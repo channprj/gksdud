@@ -103,10 +103,42 @@ func runFeatureTests() {
     do { try runUpdateInstallTests() } catch { preconditionFailure("Installer tests: \(error)") }
     do { try runInstanceLockTests() } catch { preconditionFailure("Instance lock tests: \(error)") }
     runPrereleaseTests()
+    runReplacedExecutableTest()
     runOptionInputTests()
     runOptionRepeatTests()
     runNativeOptionSymbolTests()
     runEnglishSwitchTests()
+}
+
+func runReplacedExecutableTest() {
+    let fm = FileManager.default
+    let directory = fm.temporaryDirectory.appendingPathComponent("gksdud-executable-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: directory) }
+    let suite = "io.gksdud.replaced-executable-tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let executable = directory.appendingPathComponent("gksdud")
+    do {
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        try Data([1]).write(to: executable)
+        let engine = Engine(defaults: defaults, discover: { [] })
+        engine.accessibilityTrusted = { true }
+        defaults.set(true, forKey: "active")
+        let delegate = AppDelegate(engine: engine, executableURL: executable)
+        // A stand-in Mach port exercises the tap lifetime without taking system-wide input.
+        let tap = CFMachPortCreate(nil, nil, nil, nil)!
+        delegate.keyTap = tap
+        delegate.ensureKeyTap()
+        featureCheck(delegate.keyTap === tap && CFMachPortIsValid(tap), "The running executable keeps its tap")
+
+        try Data([2]).write(to: executable, options: .atomic)
+        delegate.ensureKeyTap()
+        featureCheck(delegate.keyTap == nil && !CFMachPortIsValid(tap), "Replacing the running executable must release its input tap")
+        featureCheck(engine.active, "Replacing the app preserves activation for the next launch")
+        print("PASS: executable replacement releases the input tap")
+    } catch {
+        featureCheck(false, "Executable replacement fixture: \(error)")
+    }
 }
 
 func runEnglishSwitchTests() {

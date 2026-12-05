@@ -747,7 +747,30 @@ func englishIconCase(inEnglish: Bool, lock: Bool, restores: @autoclosure () -> B
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate, NSTextFieldDelegate {
     let engine: Engine
-    init(engine: Engine = Engine()) { self.engine = engine; super.init() }
+    private let executableIsCurrent: () -> Bool
+    init(engine: Engine = Engine(), executableURL: URL? = Bundle.main.executableURL) {
+        self.engine = engine
+        self.executableIsCurrent = Self.watchExecutable(at: executableURL)
+        super.init()
+    }
+    private static func watchExecutable(at url: URL?) -> () -> Bool {
+        guard let path = url?.path else { return { false } }
+        func snapshot() -> stat? {
+            var info = stat()
+            return stat(path, &info) == 0 ? info : nil
+        }
+        var original = snapshot()
+        return {
+            guard let initial = original, let current = snapshot(),
+                  initial.st_dev == current.st_dev, initial.st_ino == current.st_ino,
+                  initial.st_ctimespec.tv_sec == current.st_ctimespec.tv_sec,
+                  initial.st_ctimespec.tv_nsec == current.st_ctimespec.tv_nsec else {
+                original = nil
+                return false
+            }
+            return true
+        }
+    }
     let installer = UpdateInstaller()
     var preparedToRelaunch = false
     lazy var optionInput = makeOptionInput()
@@ -921,6 +944,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         permissionSettingsWasActive = false
     }
     func stopKeyTap() {
+        if let source = keyTapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        if let tap = keyTap { CFMachPortInvalidate(tap) }
+        keyTapSource = nil; keyTap = nil
         appSourceFocus.cancel()
         keyboardFocus.stop()
         dropKeyboardOverlay()
@@ -930,15 +956,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         englishCaps.reset()
         cancelLongPress()
         longPress = LongPressState()
-        if let source = keyTapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        if let tap = keyTap { CFMachPortInvalidate(tap) }
         releaseHeldKeys()
-        keyTapSource = nil; keyTap = nil; pressGate.held.removeAll(); nativeRemote = NativeRemoteGate(); spaceGate = SpaceComboGate()
+        pressGate.held.removeAll(); nativeRemote = NativeRemoteGate(); spaceGate = SpaceComboGate()
         sourceKeyGate.held.removeAll(); observedCaps = nil; backquote.reset()
     }
+    private func checkTapExecutable() -> Bool {
+        guard !executableIsCurrent() else { return true }
+        // WindowServer can reject events returned by a filter whose app was replaced on disk.
+        if keyTap != nil {
+            discardHeldKeys()
+            stopKeyTap()
+        }
+        status.stringValue = "실행 중인 앱 파일이 바뀌었습니다. gksdud를 다시 실행하세요."
+        return false
+    }
     func ensureKeyTap() {
+        guard checkTapExecutable() else { return }
         defer { updateRemoteHold() }
-        guard AXIsProcessTrusted() else { stopKeyTap(); updatePressAccess(); return }
+        guard engine.accessibilityTrusted() else { stopKeyTap(); updatePressAccess(); return }
         // Paused, nothing is caught; resuming starts again from the keyboard as it is then.
         if let tap = keyTap, !CFMachPortIsValid(tap) || engine.paused { stopKeyTap() }
         syncCapsPreservation()
@@ -953,6 +988,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             eventsOfInterest: mask, callback: { _, type, event, info in
                 guard let info else { return Unmanaged.passUnretained(event) }
                 let owner = Unmanaged<AppDelegate>.fromOpaque(info).takeUnretainedValue()
+                guard owner.checkTapExecutable() else { return Unmanaged.passUnretained(event) }
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                     owner.cancelLongPress()
                     owner.optionInput.cancel()
@@ -1877,7 +1913,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         repair()
     }
     func repair() {
-        guard !engine.isUpdatingSettings else { return }
+        guard checkTapExecutable(), !engine.isUpdatingSettings else { return }
         // Without Accessibility there is no tap to switch with, so activation turns off and stays off until turned on again.
         if engine.active && !engine.accessibilityTrusted() { restoreNow(); return }
         if reactivateWhenTrusted && engine.accessibilityTrusted() { reactivateWhenTrusted = false; enabled.state = .on; toggleEnabled() }
